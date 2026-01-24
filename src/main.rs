@@ -339,30 +339,6 @@ impl HostLimiter {
     }
 }
 
-#[cfg(unix)]
-extern "C" fn sigint_handler(_: libc::c_int) {
-    unsafe {
-        // Async-signal-safe: write + _exit.
-        let msg = b"\nInterrupted (SIGINT)\n";
-        let _ = libc::write(
-            libc::STDERR_FILENO,
-            msg.as_ptr() as *const libc::c_void,
-            msg.len(),
-        );
-        libc::_exit(130);
-    }
-}
-
-#[cfg(unix)]
-fn install_sigint_exit_handler() {
-    unsafe {
-        libc::signal(libc::SIGINT, sigint_handler as usize);
-    }
-}
-
-#[cfg(not(unix))]
-fn install_sigint_exit_handler() {}
-
 fn partial_download_path_with_tag(final_path: &Path, tag: &str) -> PathBuf {
     let file_name = match final_path.file_name() {
         Some(v) => v,
@@ -380,6 +356,16 @@ fn partial_download_path_with_tag(final_path: &Path, tag: &str) -> PathBuf {
 
 fn partial_download_path(final_path: &Path) -> PathBuf {
     partial_download_path_with_tag(final_path, "")
+}
+
+async fn wait_for_ctrl_c() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("Failed to install Ctrl-C handler: {}", e);
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 async fn move_into_place(tmp_path: &Path, final_path: &Path) -> Result<()> {
@@ -835,8 +821,31 @@ fn filter_duplicate_incremental_snapshots(files: Vec<FileInfo>) -> Vec<FileInfo>
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    install_sigint_exit_handler();
-    match async_main().await {
+    let cancellation = CancellationToken::new();
+    let mut main_task = tokio::spawn(async_main(cancellation.clone()));
+
+    let join_result = tokio::select! {
+        res = &mut main_task => res,
+        _ = wait_for_ctrl_c() => {
+            cancellation.cancel();
+
+            tokio::select! {
+                res = &mut main_task => res,
+                _ = wait_for_ctrl_c() => std::process::exit(130),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => std::process::exit(130),
+            }
+        }
+    };
+
+    let result = match join_result {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("snap-fetch task panicked: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if is_cancelled(&e) {
@@ -849,10 +858,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn async_main() -> Result<()> {
+async fn async_main(cancellation: CancellationToken) -> Result<()> {
     let args = Args::parse();
-
-    let cancellation = CancellationToken::new();
 
     // Initialize logging with appropriate level
     let log_level = if args.quiet {
