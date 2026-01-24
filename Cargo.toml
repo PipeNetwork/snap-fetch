@@ -2,6 +2,12 @@
 name = "snap-fetch"
 version = "0.1.1"
 edition = "2021"
+rust-version = "1.70"
+
+[features]
+default = []
+# Enable Linux io_uring-backed file writes (auto-falls back when unavailable).
+io_uring = ["dep:io-uring"]
 
 [dependencies]
 tokio = { version = "1.36", features = ["full"] }
@@ -12,14 +18,17 @@ futures = "0.3"
 indicatif = "0.17"
 anyhow = "1.0"
 bytes = "1.5"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7" }
 clap = { version = "4.4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 rand = "0.8"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3.8"

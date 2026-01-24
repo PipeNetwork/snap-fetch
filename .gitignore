@@ -50,3 +50,9 @@ NOTES.txt
 
 # Downloads directory (if used by the app)
 /downloads/
+
+# Local snapshot test artifacts
+/test-downloads/
+
+# Partial downloads
+*.part

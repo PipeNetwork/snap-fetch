@@ -1,116 +1,323 @@
-/// Platform-specific I/O operations that use io_uring on Linux for better performance
+/// Platform-specific I/O operations.
+///
+/// On Linux, this uses `pwrite` + `fallocate` by default. If built with the
+/// `io_uring` Cargo feature, it will try to use io_uring for async writes and
+/// automatically fall back to `pwrite` if io_uring is unavailable.
 use anyhow::Result;
 use bytes::Bytes;
 use std::path::Path;
+use std::sync::OnceLock;
+
+static RUNTIME_IO_BACKEND: OnceLock<&'static str> = OnceLock::new();
+
+fn record_runtime_backend(name: &'static str) {
+    let _ = RUNTIME_IO_BACKEND.set(name);
+}
+
+/// Returns the detected runtime I/O backend, if known.
+pub fn runtime_io_backend() -> Option<&'static str> {
+    RUNTIME_IO_BACKEND.get().copied()
+}
 
 #[cfg(target_os = "linux")]
 mod linux_io {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsRawFd, IntoRawFd};
     use tokio::task;
 
-    pub struct PlatformFile {
-        fd: i32,
+    enum Backend {
+        Pwrite {
+            fd: i32,
+        },
+        #[cfg(feature = "io_uring")]
+        IoUring {
+            tx: std::sync::mpsc::Sender<UringRequest>,
+        },
     }
 
-    // SAFETY: We ensure fd is valid and only used for I/O operations
-    unsafe impl Send for PlatformFile {}
-    unsafe impl Sync for PlatformFile {}
+    pub struct PlatformFile {
+        backend: Backend,
+    }
 
     impl PlatformFile {
         pub async fn create<P: AsRef<Path>>(path: P, size: u64) -> Result<Self> {
-            let path = path.as_ref().to_owned();
+            let fd = open_and_allocate(path.as_ref(), size, true).await?;
+            Self::from_fd(fd)
+        }
 
-            // Open file in blocking task to get fd
-            let fd = task::spawn_blocking(move || -> Result<i32> {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o644)
-                    .open(&path)?;
+        pub async fn open<P: AsRef<Path>>(path: P, size: u64) -> Result<Self> {
+            let fd = open_and_allocate(path.as_ref(), size, false).await?;
+            Self::from_fd(fd)
+        }
 
-                // Pre-allocate the file
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::io::IntoRawFd;
-                    // Pre-allocate to the target size
-                    file.set_len(size)?;
-                    // Try to use fallocate if available
-                    let fd = file.as_raw_fd();
-                    unsafe {
-                        let ret = libc::fallocate(fd, 0, 0, size as libc::off_t);
-                        if ret != 0 {
-                            // Fallback to regular truncate if fallocate fails
-                            file.set_len(size)?;
-                        }
-                    }
-                    // IMPORTANT: Use into_raw_fd() to transfer ownership and prevent the file from being closed
-                    Ok(file.into_raw_fd())
+        fn from_fd(fd: i32) -> Result<Self> {
+            #[cfg(feature = "io_uring")]
+            {
+                if let Some(tx) = try_start_io_uring_worker(fd)? {
+                    super::record_runtime_backend("linux-io_uring");
+                    return Ok(PlatformFile {
+                        backend: Backend::IoUring { tx },
+                    });
                 }
+            }
 
-                #[cfg(not(target_os = "linux"))]
-                {
-                    use std::os::unix::io::IntoRawFd;
-                    Ok(file.into_raw_fd())
-                }
+            super::record_runtime_backend("linux-pwrite");
+            Ok(PlatformFile {
+                backend: Backend::Pwrite { fd },
             })
-            .await??;
-
-            Ok(PlatformFile { fd })
         }
 
         pub async fn write_at(&self, buf: Vec<u8>, offset: u64) -> Result<()> {
-            let fd = self.fd;
+            match &self.backend {
+                Backend::Pwrite { fd } => {
+                    let fd = *fd;
+                    task::spawn_blocking(move || -> Result<()> {
+                        let ret = unsafe {
+                            libc::pwrite(
+                                fd,
+                                buf.as_ptr() as *const libc::c_void,
+                                buf.len(),
+                                offset as libc::off_t,
+                            )
+                        };
 
-            // Use pwrite for positioned writes
-            task::spawn_blocking(move || -> Result<()> {
-                let ret = unsafe {
-                    libc::pwrite(
-                        fd,
-                        buf.as_ptr() as *const libc::c_void,
-                        buf.len(),
-                        offset as libc::off_t,
-                    )
-                };
+                        if ret < 0 {
+                            return Err(std::io::Error::last_os_error().into());
+                        }
 
-                if ret < 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                        if ret as usize != buf.len() {
+                            return Err(anyhow::anyhow!(
+                                "Short write: expected {} bytes, wrote {}",
+                                buf.len(),
+                                ret
+                            ));
+                        }
+
+                        Ok(())
+                    })
+                    .await?
                 }
-
-                if ret as usize != buf.len() {
-                    return Err(anyhow::anyhow!(
-                        "Short write: expected {} bytes, wrote {}",
-                        buf.len(),
-                        ret
-                    ));
+                #[cfg(feature = "io_uring")]
+                Backend::IoUring { tx } => {
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    tx.send(UringRequest::Write {
+                        buf,
+                        offset,
+                        completion: done_tx,
+                    })
+                    .map_err(|_| anyhow::anyhow!("io_uring worker stopped"))?;
+                    done_rx
+                        .await
+                        .map_err(|_| anyhow::anyhow!("io_uring worker dropped completion"))?
                 }
-
-                Ok(())
-            })
-            .await?
+            }
         }
 
         pub async fn sync_all(&self) -> Result<()> {
-            let fd = self.fd;
-            task::spawn_blocking(move || -> Result<()> {
-                let ret = unsafe { libc::fsync(fd) };
-                if ret != 0 {
-                    return Err(std::io::Error::last_os_error().into());
+            match &self.backend {
+                Backend::Pwrite { fd } => {
+                    let fd = *fd;
+                    task::spawn_blocking(move || -> Result<()> {
+                        let ret = unsafe { libc::fsync(fd) };
+                        if ret != 0 {
+                            return Err(std::io::Error::last_os_error().into());
+                        }
+                        Ok(())
+                    })
+                    .await?
                 }
-                Ok(())
-            })
-            .await?
+                #[cfg(feature = "io_uring")]
+                Backend::IoUring { tx } => {
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    tx.send(UringRequest::Sync {
+                        completion: done_tx,
+                    })
+                    .map_err(|_| anyhow::anyhow!("io_uring worker stopped"))?;
+                    done_rx
+                        .await
+                        .map_err(|_| anyhow::anyhow!("io_uring worker dropped completion"))?
+                }
+            }
         }
     }
 
     impl Drop for PlatformFile {
         fn drop(&mut self) {
-            unsafe {
-                libc::close(self.fd);
+            match &self.backend {
+                Backend::Pwrite { fd } => unsafe {
+                    libc::close(*fd);
+                },
+                #[cfg(feature = "io_uring")]
+                Backend::IoUring { tx } => {
+                    let _ = tx.send(UringRequest::Shutdown);
+                }
             }
+        }
+    }
+
+    async fn open_and_allocate(path: &Path, size: u64, truncate: bool) -> Result<i32> {
+        let path = path.to_owned();
+        task::spawn_blocking(move || -> Result<i32> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(truncate)
+                .mode(0o644)
+                .open(&path)?;
+
+            // Ensure the file is at least the target size (does not wipe existing data).
+            file.set_len(size)?;
+
+            // Try to use fallocate for smaller files. For very large files this can
+            // take a long time on some filesystems and hurt "time to first bytes".
+            let fd = file.as_raw_fd();
+            const FALLOCATE_EAGER_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8GiB
+            if size <= FALLOCATE_EAGER_MAX_BYTES {
+                unsafe {
+                    let _ = libc::fallocate(fd, 0, 0, size as libc::off_t);
+                }
+            }
+
+            // Transfer ownership and prevent the file from being closed when dropped.
+            Ok(file.into_raw_fd())
+        })
+        .await?
+    }
+
+    #[cfg(feature = "io_uring")]
+    enum UringRequest {
+        Write {
+            buf: Vec<u8>,
+            offset: u64,
+            completion: tokio::sync::oneshot::Sender<Result<()>>,
+        },
+        Sync {
+            completion: tokio::sync::oneshot::Sender<Result<()>>,
+        },
+        Shutdown,
+    }
+
+    #[cfg(feature = "io_uring")]
+    fn try_start_io_uring_worker(fd: i32) -> Result<Option<std::sync::mpsc::Sender<UringRequest>>> {
+        let ring = match io_uring::IoUring::new(256) {
+            Ok(ring) => ring,
+            Err(e) => {
+                tracing::debug!("io_uring unavailable ({}); falling back to pwrite", e);
+                return Ok(None);
+            }
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<UringRequest>();
+        let thread_result = std::thread::Builder::new()
+            .name("snap-fetch-io-uring".to_string())
+            .spawn(move || uring_worker_loop(ring, fd, rx));
+
+        if let Err(e) = thread_result {
+            tracing::debug!(
+                "Failed to spawn io_uring worker thread ({}); falling back to pwrite",
+                e
+            );
+            return Ok(None);
+        }
+
+        tracing::debug!("Using io_uring for file writes");
+        Ok(Some(tx))
+    }
+
+    #[cfg(feature = "io_uring")]
+    fn uring_worker_loop(
+        mut ring: io_uring::IoUring,
+        fd: i32,
+        rx: std::sync::mpsc::Receiver<UringRequest>,
+    ) {
+        use io_uring::{opcode, types};
+
+        let mut shutting_down = false;
+
+        while let Ok(req) = rx.recv() {
+            match req {
+                UringRequest::Write {
+                    buf,
+                    offset,
+                    completion,
+                } => {
+                    let len = buf.len();
+                    let entry = opcode::Write::new(
+                        types::Fd(fd),
+                        buf.as_ptr(),
+                        len.try_into().unwrap_or(u32::MAX),
+                    )
+                    .offset(offset)
+                    .build()
+                    .user_data(1);
+
+                    let result = (|| -> Result<()> {
+                        unsafe {
+                            ring.submission()
+                                .push(&entry)
+                                .map_err(|_| anyhow::anyhow!("io_uring submission queue full"))?;
+                        }
+                        ring.submit_and_wait(1)?;
+
+                        let cqe = ring
+                            .completion()
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("io_uring missing completion"))?;
+                        let res = cqe.result();
+                        if res < 0 {
+                            return Err(std::io::Error::from_raw_os_error(-res).into());
+                        }
+
+                        let wrote = res as usize;
+                        if wrote != len {
+                            return Err(anyhow::anyhow!(
+                                "Short write: expected {} bytes, wrote {}",
+                                len,
+                                wrote
+                            ));
+                        }
+                        Ok(())
+                    })();
+
+                    let _ = completion.send(result);
+                }
+                UringRequest::Sync { completion } => {
+                    let entry = opcode::Fsync::new(types::Fd(fd)).build().user_data(2);
+                    let result = (|| -> Result<()> {
+                        unsafe {
+                            ring.submission()
+                                .push(&entry)
+                                .map_err(|_| anyhow::anyhow!("io_uring submission queue full"))?;
+                        }
+                        ring.submit_and_wait(1)?;
+                        let cqe = ring
+                            .completion()
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("io_uring missing completion"))?;
+                        let res = cqe.result();
+                        if res < 0 {
+                            return Err(std::io::Error::from_raw_os_error(-res).into());
+                        }
+                        Ok(())
+                    })();
+
+                    let _ = completion.send(result);
+                }
+                UringRequest::Shutdown => {
+                    shutting_down = true;
+                    break;
+                }
+            }
+        }
+
+        if !shutting_down {
+            tracing::debug!("io_uring worker stopped (channel closed)");
+        }
+
+        unsafe {
+            libc::close(fd);
         }
     }
 }
@@ -130,6 +337,7 @@ mod other_io {
 
     impl PlatformFile {
         pub async fn create<P: AsRef<Path>>(path: P, size: u64) -> Result<Self> {
+            super::record_runtime_backend("tokio");
             let file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -138,6 +346,24 @@ mod other_io {
                 .await?;
 
             // Pre-allocate the file
+            file.set_len(size).await?;
+
+            Ok(PlatformFile {
+                file: Arc::new(Mutex::new(file)),
+                current_pos: Arc::new(Mutex::new(0)),
+            })
+        }
+
+        pub async fn open<P: AsRef<Path>>(path: P, size: u64) -> Result<Self> {
+            super::record_runtime_backend("tokio");
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.as_ref())
+                .await?;
+
+            // Ensure the file is at least the target size (does not wipe existing data).
             file.set_len(size).await?;
 
             Ok(PlatformFile {
@@ -162,7 +388,7 @@ mod other_io {
         }
 
         pub async fn sync_all(&self) -> Result<()> {
-            let mut file = self.file.lock().await;
+            let file = self.file.lock().await;
             file.sync_all().await?;
             Ok(())
         }
@@ -177,6 +403,7 @@ pub use linux_io::PlatformFile;
 pub use other_io::PlatformFile;
 
 /// Optimized file writer that batches writes and uses platform-specific optimizations
+#[allow(dead_code)]
 pub struct OptimizedFileWriter {
     file: PlatformFile,
     write_buffer: Vec<u8>,
@@ -184,9 +411,20 @@ pub struct OptimizedFileWriter {
     pending_offset: Option<u64>,
 }
 
+#[allow(dead_code)]
 impl OptimizedFileWriter {
     pub async fn new<P: AsRef<Path>>(path: P, size: u64, buffer_capacity: usize) -> Result<Self> {
         let file = PlatformFile::create(path, size).await?;
+        Ok(OptimizedFileWriter {
+            file,
+            write_buffer: Vec::with_capacity(buffer_capacity),
+            buffer_capacity,
+            pending_offset: None,
+        })
+    }
+
+    pub async fn open<P: AsRef<Path>>(path: P, size: u64, buffer_capacity: usize) -> Result<Self> {
+        let file = PlatformFile::open(path, size).await?;
         Ok(OptimizedFileWriter {
             file,
             write_buffer: Vec::with_capacity(buffer_capacity),
@@ -222,6 +460,10 @@ impl OptimizedFileWriter {
         Ok(())
     }
 
+    pub async fn flush(&mut self) -> Result<()> {
+        self.flush_buffer().await
+    }
+
     async fn flush_buffer(&mut self) -> Result<()> {
         if !self.write_buffer.is_empty() {
             if let Some(offset) = self.pending_offset {
@@ -242,17 +484,27 @@ impl OptimizedFileWriter {
     }
 }
 
-/// Get a string describing the I/O backend being used
-pub fn io_backend() -> &'static str {
-    #[cfg(target_os = "linux")]
+/// Get a string describing the I/O backend chosen at build time.
+pub fn io_backend_build() -> &'static str {
+    #[cfg(all(target_os = "linux", feature = "io_uring"))]
     {
-        "linux-optimized"
+        "linux-io_uring"
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "io_uring")))]
+    {
+        "linux-pwrite"
     }
 
     #[cfg(not(target_os = "linux"))]
     {
         "tokio"
     }
+}
+
+/// Get a string describing the I/O backend being used (runtime if known).
+pub fn io_backend() -> &'static str {
+    runtime_io_backend().unwrap_or_else(io_backend_build)
 }
 
 #[cfg(test)]
@@ -263,11 +515,14 @@ mod tests {
 
     #[test]
     fn test_io_backend() {
-        #[cfg(target_os = "linux")]
-        assert_eq!(io_backend(), "linux-optimized");
+        #[cfg(all(target_os = "linux", feature = "io_uring"))]
+        assert_eq!(io_backend_build(), "linux-io_uring");
+
+        #[cfg(all(target_os = "linux", not(feature = "io_uring")))]
+        assert_eq!(io_backend_build(), "linux-pwrite");
 
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(io_backend(), "tokio");
+        assert_eq!(io_backend_build(), "tokio");
     }
 
     #[tokio::test]

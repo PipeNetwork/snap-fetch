@@ -1,6 +1,6 @@
 # snap-fetch
 
-A high-performance file downloader designed to fetch files listed in the JSON response from [data.pipenetwork.com/publicStatus](https://data.pipenetwork.com/publicStatus).
+A high-performance file downloader designed to fetch Solana snapshot files listed in the snapshot manifest at `https://data.pipedev.network/snapshot-manifest.json`.
 
 ## Solana Validator Usage
 
@@ -39,23 +39,23 @@ The Solana validator software will automatically:
 ## Features
 
 - Optimized for high-bandwidth connections (10-20 Gbps)
-- Uses byte range requests to download files in parallel chunks
-- Multi-level parallelism:
-  - Multiple files downloaded concurrently
-  - Each file split into multiple chunks downloaded in parallel
-- Progress bars for overall download and individual files
-- Configurable concurrency and chunk sizes
+- Automatically probes the server and selects an optimal download strategy (no performance flags/knobs)
+- Caches per-host tuning automatically for faster subsequent runs (`$XDG_CACHE_HOME/snap-fetch/strategy-cache.json` or `~/.cache/snap-fetch/strategy-cache.json`)
+- Uses byte range requests (when supported) to download files in parallel chunks
+- Downloads multiple snapshot files concurrently (full + incrementals)
+- Single-line progress bar (aggregated bytes + speed/ETA + file count)
 - Automatic retries with exponential backoff
-- Pre-allocates file space for better performance
+- Pre-sizes output files (best-effort fallocate on Linux for smaller files)
 - Skip already downloaded files
+- Downloads to `*.part` and renames on success (safe to re-run)
+- Ctrl-C exits immediately (SIGINT -> exit code 130)
 - URL substitution for downloading from alternative servers
-- Support for servers that don't implement Range requests
-- Intelligent chunk sizing based on file size
+- Automatic fallback for servers that don't implement Range requests
 - Connection pooling and HTTP/2 optimizations
-- Fast parallel metadata retrieval
 - Memory-efficient large file handling
 - Buffered I/O for maximum disk performance
-- Linux-specific optimizations (pwrite, fallocate) for better performance
+- Linux-specific optimizations (pwrite, fallocate when beneficial)
+- Optional Linux io_uring-backed writes (`cargo build --release --features io_uring`)
 
 ## Usage
 
@@ -64,20 +64,11 @@ snap-fetch [OPTIONS]
 
 OPTIONS:
     -o, --output-dir <OUTPUT_DIR>       Output directory for downloaded files [default: downloads]
-    -c, --concurrency <CONCURRENCY>     Number of concurrent downloads [default: 30]
-    -s, --chunk-size <CHUNK_SIZE>       Size of each byte range request in bytes [default: 20971520 (20MB)]
-    --chunks-per-file <CHUNKS_PER_FILE> Number of concurrent chunk downloads per file [default: 50]
-    --timeout <TIMEOUT>                 Connection timeout in seconds [default: 300]
-    --max-retries <MAX_RETRIES>         Maximum number of retries for failed chunks [default: 3]
-    --status-url <STATUS_URL>           Custom URL for the status JSON
+    --status-url <STATUS_URL>           Custom URL for the manifest JSON
     --skip-existing                     Skip files that already exist in the output directory
     --base-url <BASE_URL>               Substitute base URL for downloads (e.g., http://207.121.20.172:8080)
-    --no-range                          Disable Range requests for servers that don't support them
     --latest-only                       Only download the latest snapshot and newer incremental snapshots [default: true]
     --save-hash-name                    Save files using the hash from the URL instead of the original filename
-    --dynamic-chunks                    Enable adaptive chunk sizing based on file size [default: true]
-    --aggressive                        Enable aggressive mode for maximum bandwidth utilization
-    --show-tuning                       Show system tuning recommendations for maximum performance
     -q, --quiet                         Reduce output to warnings and errors only
     -v, --verbose                       Show verbose output including debug information
     --no-progress                       Disable progress bars
@@ -87,22 +78,10 @@ OPTIONS:
 
 ## Examples
 
-Download all files with default settings (optimized for 100Mbps-1Gbps):
+Download snapshots with fully automatic tuning:
 
 ```
 snap-fetch
-```
-
-**Maximum performance mode for high-bandwidth connections (1Gbps+):**
-
-```
-snap-fetch --aggressive
-```
-
-Use custom settings for a 10Gbps connection:
-
-```
-snap-fetch --chunks-per-file 200 --chunk-size 104857600 -c 50
 ```
 
 Save files to a specific directory:
@@ -122,13 +101,9 @@ snap-fetch --skip-existing
 - Are empty (0 bytes)
 - Have different sizes than the server reports
 
+Partial/in-progress downloads are written to `*.part` and are never treated as complete.
+
 This ensures you never skip corrupted or incomplete downloads.
-
-Show system tuning recommendations:
-
-```
-snap-fetch --show-tuning
-```
 
 Use an alternative server to download files:
 
@@ -162,52 +137,17 @@ cargo build --release
 
 The optimized binary will be in `target/release/snap-fetch`
 
-## Performance Tuning
+### Linux io_uring build (optional)
 
-### Quick Start for High Bandwidth
-
-For connections **1 Gbps or faster**, use aggressive mode:
 ```
-snap-fetch --aggressive
+cargo build --release --features io_uring
 ```
-
-### Detailed Tuning Guide
-
-1. **View system-specific tuning recommendations:**
-   ```
-   snap-fetch --show-tuning
-   ```
-
-2. **Automatic optimization based on file size:**
-   - The new defaults (50 chunks @ 20MB each) are optimized for 100Mbps-1Gbps
-   - Auto-scaling increases parallelism up to 100 chunks for large files
-   - Dynamic chunks automatically adjust: 10MB (<100MB files), 20MB (<1GB), 50MB (>1GB)
-
-3. **Manual tuning by connection speed:**
-   - **100 Mbps - 1 Gbps**: Use defaults
-   - **1-10 Gbps**: `snap-fetch --aggressive` or `--chunks-per-file 100 --chunk-size 52428800`
-   - **10+ Gbps**: `snap-fetch --chunks-per-file 200 --chunk-size 104857600`
-
-4. **HTTP/2 optimizations** (automatically configured):
-   - 16MB stream windows for better throughput
-   - 64MB connection windows
-   - 200 persistent connections per host
-   - Aggressive keep-alive settings
 
 ## Memory and Performance Optimizations
 
-The downloader uses a **streaming write architecture** that provides:
-
-- **99%+ memory reduction**: Uses only ~200-650MB RAM regardless of file size (previously required full file size in RAM)
-- **Optimized performance**: Async I/O, lock-free operations, and batch writes minimize overhead
-- **Scalable**: Can download any size file on systems with limited RAM
-
-Memory usage formula: `(chunks_per_file × chunk_size) + buffer_overhead`
-
-For memory-constrained systems:
-```bash
-snap-fetch --chunks-per-file 5 --chunk-size 5242880  # Uses ~25MB active memory
-```
+The downloader streams data and uses an auto-tuned range strategy when supported:
+- Detects Range support and probes throughput to select parallelism + range size automatically
+- Keeps disk writes efficient via pre-sizing and buffered I/O
 
 ## Hardware Requirements
 
@@ -241,10 +181,9 @@ For optimal performance, the following hardware specifications are recommended:
 
 ## System Requirements
 
-- Rust 1.60 or later
+- Rust 1.70 or later
 - Sufficient disk space for downloads
 - Internet connection (optimal performance on 10-20 Gbps links)
-- For large files (>50GB): Sufficient RAM to buffer all chunks
 
 ## Development
 
